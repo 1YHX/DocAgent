@@ -35,3 +35,4 @@ class AgentState(TypedDict, total=False):
     route: Route
     history: list[str]
     chat_history: list[ConversationTurn]
+    elapsed_seconds: float

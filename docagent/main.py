@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import time
 
 from docagent.cli import print_cli_error, run_chat, run_compare, run_demo, run_doctor, run_sources, run_status
 from docagent.graph import build_graph
 from docagent.ingest import ingest
 from docagent.nodes import generate_baseline, retrieve
-from docagent.resume import answer_resume_project_question
 from docagent.state import AgentState, ConversationTurn
 
 _IDENTITY_TRIGGERS = (
@@ -53,17 +53,31 @@ def ask(
         "history": history,
         "chat_history": chat_history or [],
     }
+    t0 = time.perf_counter()
     if baseline:
         retrieved = retrieve(initial)
         answer = generate_baseline({**initial, **retrieved})
-        return {**initial, **retrieved, **answer}
+        return {**initial, **retrieved, **answer, "elapsed_seconds": time.perf_counter() - t0}
     identity_answer = _answer_identity_question(question)
     if identity_answer:
-        return identity_answer
-    structured_answer = answer_resume_project_question(question, query=search_query)
-    if structured_answer:
-        return structured_answer
-    return build_graph(on_token=on_token).invoke(initial)
+        return {**identity_answer, "elapsed_seconds": time.perf_counter() - t0}
+    result = build_graph(on_token=on_token).invoke(initial)
+    return {**result, "elapsed_seconds": time.perf_counter() - t0}
+
+
+def _format_evidence_preview(doc) -> str:
+    source = doc.metadata.get("source", "unknown")
+    chunk_id = doc.metadata.get("chunk_id", "?")
+    page_part = ""
+    if "page" in doc.metadata:
+        try:
+            page_part = f" page={int(doc.metadata['page']) + 1}"
+        except (TypeError, ValueError):
+            page_part = f" page={doc.metadata['page']}"
+    snippet = " ".join(str(doc.page_content).split())
+    if len(snippet) > 80:
+        snippet = snippet[:77] + "..."
+    return f"{source}{page_part} chunk={chunk_id}: {snippet}"
 
 
 def print_result(result: AgentState, show_trace: bool = False) -> None:
@@ -73,10 +87,18 @@ def print_result(result: AgentState, show_trace: bool = False) -> None:
         print(f"\nSelf-check: {result['self_check']}")
         if str(result["self_check"]).lower().startswith("unsupported"):
             print("Warning: self-check marked this answer as unsupported by the retrieved evidence.")
-    if show_trace and result.get("history"):
-        print("\nTrace:")
-        for item in result["history"]:
-            print(f"- {item}")
+    if show_trace:
+        evidence_docs = result.get("relevant_documents") or result.get("documents") or []
+        if evidence_docs:
+            print("\nEvidence:")
+            for index, doc in enumerate(evidence_docs, start=1):
+                print(f"- [{index}] {_format_evidence_preview(doc)}")
+        if result.get("history"):
+            print("\nTrace:")
+            for item in result["history"]:
+                print(f"- {item}")
+        if "elapsed_seconds" in result:
+            print(f"\nElapsed: {result['elapsed_seconds']:.2f}s")
 
 
 def main() -> None:

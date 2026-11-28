@@ -114,3 +114,43 @@ def test_graph_revises_unsupported_answer_once():
     assert checks == ["错误答案", "修正答案"]
     assert result["answer"] == "修正答案"
     assert result["self_check"] == "supported。已修正。"
+
+
+def test_graph_runs_contextualize_before_retrieve():
+    seen_queries = []
+
+    def contextualize(state):
+        return {"standalone_question": "独立问题", "query": "独立问题"}
+
+    def retrieve(state):
+        seen_queries.append(state["query"])
+        return {"documents": ["doc"]}
+
+    def grade(state):
+        return {"relevant_documents": ["doc"]}
+
+    def decide(state):
+        return {"route": "generate"}
+
+    def route(state):
+        return "generate"
+
+    def generate(state):
+        return {"answer": "ok"}
+
+    def self_check(state):
+        return {"self_check": "supported"}
+
+    graph = build_graph(
+        contextualize_node=contextualize,
+        retrieve_node=retrieve,
+        grade_node=grade,
+        decide_node_fn=decide,
+        decide_router=route,
+        generate_node=generate,
+        self_check_node=self_check,
+    )
+
+    result = graph.invoke({"question": "它是什么", "query": "它是什么", "retry_count": 0, "history": []})
+    assert seen_queries == ["独立问题"]
+    assert result["standalone_question"] == "独立问题"

@@ -88,21 +88,19 @@ def test_build_contextual_query_without_history_returns_question():
 def test_build_contextual_query_includes_previous_turn():
     history = [
         {
-            "question": "张三手里有什么项目，都介绍一下我看看",
-            "answer": "根据资料，张三手中有以下两个项目：日程助手和 Novel2Script。",
+            "question": "DocAgent 的核心流程是什么？",
+            "answer": "主要包括 Retrieve、Grade、Decide 等节点。",
         }
     ]
-    query = cli.build_contextual_query("不是三个项目嘛？", history)
+    query = cli.build_contextual_query("它怎么防止幻觉？", history)
 
-    assert "张三手里有什么项目，都介绍一下我看看；不是三个项目嘛？" in query
-    assert "核实项目列表、项目数量、是否存在补充项目" in query
+    assert query == "DocAgent 的核心流程是什么？；它怎么防止幻觉？"
 
 
-def test_build_contextual_query_plain_follow_up_no_count_keywords():
-    history = [{"question": "张三有哪些项目", "answer": ""}]
+def test_build_contextual_query_plain_follow_up_no_extra_suffix():
+    history = [{"question": "DocAgent 有哪些命令", "answer": ""}]
     query = cli.build_contextual_query("再介绍一下第一个", history)
-    assert query == "张三有哪些项目；再介绍一下第一个"
-    assert "核实" not in query
+    assert query == "DocAgent 有哪些命令；再介绍一下第一个"
 
 
 def test_build_contextual_query_uses_only_last_two_turns():

@@ -21,7 +21,9 @@ def _load_pdf(path: Path) -> list[Document]:
     reader = PdfReader(str(path))
     docs = []
     for page_num, page in enumerate(reader.pages):
-        text = page.extract_text() or ""
+        text = (page.extract_text() or "").strip()
+        if not text:
+            continue
         docs.append(Document(
             page_content=text,
             metadata={"source": str(path), "page": page_num},
@@ -70,6 +72,11 @@ def ingest(config: Settings = settings, reset: bool = False) -> int:
         raise RuntimeError(f"No supported documents found in {config.source_dir}. Add .md, .txt, or .pdf files.")
 
     chunks = split_documents(documents, config)
+    if not chunks:
+        raise RuntimeError(
+            f"Documents in {config.source_dir} produced no extractable text chunks "
+            "(for example, scanned PDFs without a text layer)."
+        )
     vectorstore = get_vectorstore(config)
     if reset:
         vectorstore.reset_collection()

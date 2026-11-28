@@ -207,7 +207,7 @@ def run_chat(show_trace: bool = False, baseline: bool = False) -> None:
             continue
 
         try:
-            contextual_query = build_contextual_query(user_input, chat_history)
+            contextual_query = build_contextual_query(user_input, chat_history) if baseline_enabled else None
 
             def _on_token(chunk: str) -> None:
                 print(chunk, end="", flush=True)
@@ -235,11 +235,7 @@ def build_contextual_query(question: str, chat_history: list[ConversationTurn]) 
 
     recent = chat_history[-_QUERY_CONTEXT_TURNS:]
     parts = [turn["question"] for turn in recent] + [question]
-    query = "；".join(parts)
-
-    if any(keyword in question for keyword in ["几个", "多少", "三个", "第三", "还有", "不是"]):
-        query += "；核实项目列表、项目数量、是否存在补充项目"
-    return query
+    return "；".join(parts)
 
 
 def _normalize_chat_command(user_input: str) -> str:

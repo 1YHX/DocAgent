@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
+import re
+from collections import Counter
 from collections.abc import Callable
 
 from langchain_core.documents import Document
@@ -12,6 +15,7 @@ from docagent.state import AgentState, ConversationTurn, Grade, Route
 from docagent.vectorstore import get_vectorstore
 
 TokenCallback = Callable[[str], None]
+_AGGREGATION_KEYWORDS = ("列表", "哪些", "几个", "多少", "全部", "所有", "汇总", "对比", "总结", "还有")
 
 
 def format_documents(documents: list[Document]) -> str:
@@ -47,17 +51,182 @@ def _format_chat_history_block(turns: list[ConversationTurn]) -> str:
     return "\n".join(lines)
 
 
+def _doc_key(doc: Document) -> tuple[object, object, object, str]:
+    return (
+        doc.metadata.get("source"),
+        doc.metadata.get("page"),
+        doc.metadata.get("chunk_id"),
+        doc.page_content,
+    )
+
+
+def _merge_relevant_documents(existing: list[Document], newly_found: list[Document]) -> list[Document]:
+    merged: list[Document] = []
+    seen: set[tuple[object, object, object, str]] = set()
+    for doc in [*existing, *newly_found]:
+        key = _doc_key(doc)
+        if key not in seen:
+            seen.add(key)
+            merged.append(doc)
+    return merged
+
+
+def _tokenize_for_bm25(text: str) -> list[str]:
+    tokens: list[str] = []
+    for segment in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", text.lower()):
+        if re.fullmatch(r"[\u4e00-\u9fff]+", segment):
+            tokens.extend(segment)
+            if len(segment) > 1:
+                tokens.extend(segment[i : i + 2] for i in range(len(segment) - 1))
+        else:
+            tokens.append(segment)
+    return tokens
+
+
+def _bm25_rank(query: str, corpus: list[Document], top_n: int) -> list[Document]:
+    query_tokens = _tokenize_for_bm25(query)
+    if not query_tokens or not corpus:
+        return []
+
+    doc_tokens_list = [_tokenize_for_bm25(doc.page_content) for doc in corpus]
+    avg_dl = sum(len(t) for t in doc_tokens_list) / len(doc_tokens_list)
+    if avg_dl == 0:
+        return []
+
+    doc_freqs: Counter[str] = Counter()
+    for tokens in doc_tokens_list:
+        doc_freqs.update(set(tokens))
+
+    n_docs = len(corpus)
+    k1 = 1.5
+    b = 0.75
+    scored: list[tuple[float, int]] = []
+    unique_query_tokens = set(query_tokens)
+
+    for idx, tokens in enumerate(doc_tokens_list):
+        if not tokens:
+            continue
+        tf = Counter(tokens)
+        dl = len(tokens)
+        score = 0.0
+        for term in unique_query_tokens:
+            freq = tf.get(term, 0)
+            if freq == 0:
+                continue
+            df = doc_freqs[term]
+            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            denom = freq + k1 * (1.0 - b + b * dl / avg_dl)
+            score += idf * (freq * (k1 + 1.0) / denom)
+        if score > 0:
+            scored.append((score, idx))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [corpus[idx] for _, idx in scored[:top_n]]
+
+
+def _hybrid_rrf_fuse(
+    vector_docs: list[Document],
+    lexical_docs: list[Document],
+    top_k: int,
+    rrf_k: int = 60,
+) -> list[Document]:
+    if not lexical_docs:
+        return vector_docs[:top_k]
+
+    scores: dict[tuple[object, object, object, str], float] = {}
+    doc_by_key: dict[tuple[object, object, object, str], Document] = {}
+
+    for rank, doc in enumerate(vector_docs, start=1):
+        key = _doc_key(doc)
+        doc_by_key.setdefault(key, doc)
+        scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
+
+    for rank, doc in enumerate(lexical_docs, start=1):
+        key = _doc_key(doc)
+        doc_by_key.setdefault(key, doc)
+        scores[key] = scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
+
+    ranked_keys = sorted(scores, key=lambda k: scores[k], reverse=True)
+    return [doc_by_key[k] for k in ranked_keys[:top_k]]
+
+
+def _load_corpus_documents(vectorstore) -> list[Document]:
+    if not hasattr(vectorstore, "get"):
+        return []
+    try:
+        data = vectorstore.get(include=["documents", "metadatas"])
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    texts = data.get("documents") or []
+    metadatas = data.get("metadatas") or [{} for _ in texts]
+    corpus: list[Document] = []
+    for text, meta in zip(texts, metadatas):
+        if text:
+            corpus.append(Document(page_content=str(text), metadata=dict(meta or {})))
+    return corpus
+
+
+def contextualize_query(state: AgentState) -> AgentState:
+    chat_history = state.get("chat_history") or []
+    question = state["question"]
+    existing_standalone = state.get("standalone_question")
+    if not chat_history or (existing_standalone and existing_standalone != question):
+        return {}
+
+    recent = chat_history[-2:]
+    history_lines = []
+    for turn in recent:
+        history_lines.append(f"用户：{turn['question']}")
+        answer_preview = " ".join(str(turn.get("answer", "")).split())[:200]
+        if answer_preview:
+            history_lines.append(f"助手：{answer_preview}")
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "你是多轮对话问题改写助手。结合对话历史，把用户的当前追问改写成一个语义完整、不依赖上下文代词的独立中文问题。"
+                "如果当前问题本身已经完整，保持原意即可。只输出改写后的问题，不要解释。",
+            ),
+            ("human", "对话历史：\n{chat_history}\n\n当前问题：{question}\n\n独立问题："),
+        ]
+    )
+    rewritten = ""
+    try:
+        response = (prompt | build_chat_model()).invoke(
+            {"chat_history": "\n".join(history_lines), "question": question}
+        )
+        rewritten = str(response.content).strip()
+    except Exception:
+        rewritten = ""
+
+    if not rewritten:
+        rewritten = "；".join([turn["question"] for turn in recent] + [question])
+
+    history = state.get("history", []) + [f"contextualize: {rewritten}"]
+    return {"standalone_question": rewritten, "query": rewritten, "history": history}
+
+
 def retrieve(state: AgentState, app_settings: Settings = settings) -> AgentState:
     query = state.get("query") or state["question"]
     search_k = search_k_for_query(query, app_settings)
-    retriever = get_vectorstore(app_settings).as_retriever(search_kwargs={"k": search_k})
-    documents = retriever.invoke(query)
-    history = state.get("history", []) + [f"retrieve: {query} -> {len(documents)} docs (k={search_k})"]
+    vectorstore = get_vectorstore(app_settings)
+    retriever = vectorstore.as_retriever(search_kwargs={"k": search_k})
+    vector_docs = retriever.invoke(query)
+
+    corpus = _load_corpus_documents(vectorstore)
+    lexical_docs = _bm25_rank(query, corpus, top_n=search_k) if corpus else []
+    documents = _hybrid_rrf_fuse(vector_docs, lexical_docs, top_k=search_k)
+    mode = "hybrid" if lexical_docs else "vector"
+
+    history = state.get("history", []) + [f"retrieve: {query} -> {len(documents)} docs (k={search_k}, mode={mode})"]
     return {"query": query, "documents": documents, "history": history}
 
 
 def search_k_for_query(query: str, app_settings: Settings = settings) -> int:
-    if any(keyword in query for keyword in ["项目", "经历", "列表", "几个", "多少", "第三", "还有"]):
+    if any(keyword in query for keyword in _AGGREGATION_KEYWORDS):
         return max(app_settings.top_k, 8)
     return app_settings.top_k
 
@@ -93,8 +262,8 @@ def grade_documents(state: AgentState, app_settings: Settings = settings) -> Age
             (
                 "system",
                 "你是 RAG 检索质量评估器。判断每个片段是否包含回答问题所需的信息。"
-                "如果问题在核实列表、数量或是否遗漏，包含候选条目、项目细节或经历条目的片段也算相关，"
-                "即使片段没有直接写出总数。"
+                "如果问题在核实列表、数量或是否遗漏，包含相关候选条目或细节的片段也算相关，"
+                "即使单个片段没有直接写出总数。"
                 "只输出 JSON 对象，格式为 {{\"grades\": [...]}}，不要输出 Markdown。每项格式："
                 '{{"doc_index": 0, "relevant": true, "confidence": 0.0, "reason": "简短原因"}}。'
                 "confidence 是 0 到 1 的小数，表示该片段足以回答问题的把握。",
@@ -107,18 +276,26 @@ def grade_documents(state: AgentState, app_settings: Settings = settings) -> Age
     response = (prompt | grader).invoke(
         {"question": question_for_prompt(state), "context": format_documents(documents)}
     )
-    grades = _parse_grades(str(response.content), len(documents))
-    relevant_docs = [
+    raw_content = str(response.content)
+    grades = _parse_grades(raw_content, len(documents))
+    newly_relevant = [
         documents[item["doc_index"]]
         for item in grades
         if item["relevant"] and item["confidence"] >= app_settings.min_relevance_confidence
     ]
+    relevant_docs = _merge_relevant_documents(state.get("relevant_documents", []), newly_relevant)
     avg_confidence = _avg_relevant_confidence(grades)
+    grade_summary = (
+        f"grade: {len(newly_relevant)}/{len(documents)} relevant docs "
+        f"(total_relevant={len(relevant_docs)}, avg_confidence={_format_confidence(avg_confidence)}, "
+        f"threshold={app_settings.min_relevance_confidence:.2f})"
+    )
+    extra_notes = []
+    if not grades and raw_content.strip():
+        extra_notes.append("grade_warning: failed to parse structured grades JSON")
     history = state.get("history", []) + [
-        (
-            f"grade: {len(relevant_docs)}/{len(documents)} relevant docs "
-            f"(avg_confidence={_format_confidence(avg_confidence)}, threshold={app_settings.min_relevance_confidence:.2f})"
-        ),
+        grade_summary,
+        *extra_notes,
         *_format_grade_reasons(grades),
     ]
     return {"grades": grades, "relevant_documents": relevant_docs, "history": history}
@@ -189,15 +366,27 @@ def _extract_json_payload(raw: str) -> str:
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
 
-    array_start = cleaned.find("[")
-    array_end = cleaned.rfind("]")
-    if array_start != -1 and array_end != -1 and array_end > array_start:
-        return cleaned[array_start : array_end + 1]
+    if cleaned.startswith(("{", "[")):
+        try:
+            json.loads(cleaned)
+            return cleaned
+        except json.JSONDecodeError:
+            pass
 
     object_start = cleaned.find("{")
     object_end = cleaned.rfind("}")
-    if object_start != -1 and object_end != -1 and object_end > object_start:
+    array_start = cleaned.find("[")
+    array_end = cleaned.rfind("]")
+
+    has_object = object_start != -1 and object_end > object_start
+    has_array = array_start != -1 and array_end > array_start
+
+    # Prefer whichever outer container appears first so `[1]` inside a JSON string
+    # field does not truncate an outer `{"grades": [...]}` object.
+    if has_object and (not has_array or object_start < array_start):
         return cleaned[object_start : object_end + 1]
+    if has_array:
+        return cleaned[array_start : array_end + 1]
 
     return cleaned
 
@@ -285,9 +474,8 @@ def make_generate_node(on_token: TokenCallback | None = None) -> Callable[[Agent
                     "并说明当前知识库包含的文档内容供用户参考。"
                     "其他问题必须只基于资料回答，不要补充资料外事实；资料不足时明确说资料中未找到相关信息。"
                     "当问题要求统计、核实数量或列举条目时，可以基于资料中明确出现的不同条目名称计数，"
-                    "但必须说明计数口径。处理简历时，要区分“项目经历”和“科研经历”："
-                    "除非用户明确要求广义经历，否则科研经历不要计入项目数量。"
-                    "答案末尾用“依据：”列出来源。",
+                    "同时严格区分文档中的不同栏目或类别，并在回答中说明计数口径。"
+                    "答案末尾用“依据：”列出来源（标注文件名、页码与片段编号）。",
                 ),
                 ("human", "问题：{question}\n\n可用资料：\n{context}\n\n请回答："),
             ]
@@ -299,9 +487,12 @@ def make_generate_node(on_token: TokenCallback | None = None) -> Callable[[Agent
             q = f"[历史对话]\n{history_block}\n\n[当前问题]\n{q}"
         input_dict = {"question": q, "context": format_documents(docs)}
         if on_token:
-            chunks = [chunk.content for chunk in chain.stream(input_dict) if chunk.content]
-            for chunk in chunks:
-                on_token(chunk)
+            chunks: list[str] = []
+            for chunk in chain.stream(input_dict):
+                if chunk.content:
+                    text = str(chunk.content)
+                    chunks.append(text)
+                    on_token(text)
             answer = "".join(chunks)
         else:
             answer = str(chain.invoke(input_dict).content)
@@ -320,9 +511,8 @@ def make_revise_node(on_token: TokenCallback | None = None) -> Callable[[AgentSt
                     "system",
                     "你是 DocAgent 的答案纠错器，是一个 AI 助手，不是知识库中描述的任何人物。"
                     "上一版答案已被 self-check 判定为 unsupported。"
-                    "请根据资料和 self-check 的批评重写答案。必须修正遗漏、误数、误分类等问题。"
-                    "如果资料支持通过枚举条目得到数量，可以明确给出数量，并说明计数口径。"
-                    "处理简历时，科研经历不要计入项目数量；“项目经历”下的独立项目和明确写作“补充项目”的条目可以计入项目/补充项目。"
+                    "请根据资料和 self-check 的批评重写答案。必须修正遗漏、误数、误分类或无依据推断等问题。"
+                    "如果资料支持通过枚举条目得到数量，可以明确给出数量，并严格按文档原有栏目/类别说明计数口径。"
                     "不要保留上一版答案中的错误说法。",
                 ),
                 (
@@ -344,9 +534,12 @@ def make_revise_node(on_token: TokenCallback | None = None) -> Callable[[AgentSt
         }
         if on_token:
             on_token("\n\n[答案已修正]\n")
-            chunks = [chunk.content for chunk in chain.stream(input_dict) if chunk.content]
-            for chunk in chunks:
-                on_token(chunk)
+            chunks: list[str] = []
+            for chunk in chain.stream(input_dict):
+                if chunk.content:
+                    text = str(chunk.content)
+                    chunks.append(text)
+                    on_token(text)
             answer = "".join(chunks)
         else:
             answer = str(chain.invoke(input_dict).content)
@@ -375,8 +568,8 @@ def self_check(state: AgentState) -> AgentState:
             (
                 "system",
                 "你是答案事实性检查器。判断答案是否完全由资料支持。"
-                "如果答案中的数量是通过枚举资料里明确出现的不同条目得到的，且条目名称都能在资料中找到，"
-                "应视为 supported。处理简历时，要区分“项目经历”和“科研经历”。"
+                "如果答案中的数量是通过枚举资料里明确出现的不同条目得到的，且条目名称和归类都能在资料中找到依据，"
+                "应视为 supported。同时检查是否把不同栏目或类别混为一谈。"
                 "只输出 supported 或 unsupported，并附一句简短原因。",
             ),
             ("human", "问题：{question}\n答案：{answer}\n资料：\n{context}"),

@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from docagent.nodes import (
     TokenCallback,
+    contextualize_query,
     decide,
     decide_node,
     fallback,
@@ -28,6 +29,7 @@ Router = Callable[[AgentState], Route]
 
 
 def build_graph(
+    contextualize_node: Node = contextualize_query,
     retrieve_node: Node = retrieve,
     grade_node: Node = grade_documents,
     decide_node_fn: Node = decide_node,
@@ -44,6 +46,7 @@ def build_graph(
 
     graph = StateGraph(AgentState)
 
+    graph.add_node("contextualize", contextualize_node)
     graph.add_node("retrieve", retrieve_node)
     graph.add_node("grade", grade_node)
     graph.add_node("decide", decide_node_fn)
@@ -53,7 +56,8 @@ def build_graph(
     graph.add_node("self_check", self_check_node)
     graph.add_node("revise", _revise_node)
 
-    graph.add_edge(START, "retrieve")
+    graph.add_edge(START, "contextualize")
+    graph.add_edge("contextualize", "retrieve")
     graph.add_edge("retrieve", "grade")
     graph.add_edge("grade", "decide")
     graph.add_conditional_edges(

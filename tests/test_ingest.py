@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from langchain_core.documents import Document
 
-from docagent.ingest import load_documents, split_documents
+from docagent.ingest import _load_pdf, ingest, load_documents, split_documents
 from docagent.config import Settings
 
 
@@ -58,3 +58,31 @@ def test_load_documents_recurses_into_subdirectories(tmp_path):
     docs = load_documents(tmp_path)
     sources = [d.metadata["source"] for d in docs]
     assert any("nested.md" in s for s in sources)
+
+
+def test_load_pdf_skips_blank_pages(monkeypatch, tmp_path):
+    class FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class FakeReader:
+        def __init__(self, _path):
+            self.pages = [FakePage("   \n"), FakePage("Valid text"), FakePage("")]
+
+    monkeypatch.setattr("docagent.ingest.PdfReader", FakeReader)
+
+    docs = _load_pdf(tmp_path / "sample.pdf")
+    assert len(docs) == 1
+    assert docs[0].page_content == "Valid text"
+    assert docs[0].metadata["page"] == 1
+
+
+def test_ingest_raises_when_documents_have_no_extractable_text(tmp_path):
+    (tmp_path / "empty.md").write_text("   \n\n  ", encoding="utf-8")
+    config = Settings(source_dir=tmp_path, persist_dir=tmp_path / ".chroma")
+
+    with pytest.raises(RuntimeError, match="no extractable text chunks"):
+        ingest(config=config, reset=True)

@@ -82,16 +82,43 @@ def print_text_report(rows: list[dict]) -> None:
         print(f"\nTrace: {' -> '.join(row['agent_history'])}")
         print(f"Time: baseline={row['t_baseline']:.1f}s  agent={row['t_agent']:.1f}s")
 
+    if rows:
+        _print_summary(rows)
+
+
+def _print_summary(rows: list[dict]) -> None:
+    total = len(rows)
+    avg_baseline = sum(r["t_baseline"] for r in rows) / total
+    avg_agent = sum(r["t_agent"] for r in rows) / total
+    rewrites = sum(
+        1 for r in rows if any(item.startswith("rewrite[") for item in r["agent_history"])
+    )
+    fallbacks = sum(
+        1 for r in rows if any(item.startswith("fallback:") for item in r["agent_history"])
+    )
+    supported = sum(
+        1 for r in rows if str(r["agent_self_check"]).lower().startswith("supported")
+    )
+    print("\n" + "=" * 72)
+    print("Summary")
+    print("=" * 72)
+    print(f"- Questions: {total}")
+    print(f"- Avg latency: baseline={avg_baseline:.2f}s, docagent={avg_agent:.2f}s")
+    print(f"- Queries triggering rewrite: {rewrites}/{total}")
+    print(f"- Queries triggering fallback: {fallbacks}/{total}")
+    print(f"- Self-check supported: {supported}/{total}")
+
 
 def print_markdown_table(rows: list[dict]) -> None:
-    print("| # | 问题 | Baseline RAG | DocAgent | Self-check |")
-    print("|---|------|-------------|---------|-----------|")
+    print("| # | 问题 | Baseline RAG | DocAgent | Self-check | 耗时(B/D) |")
+    print("|---|------|-------------|---------|-----------|----------|")
     for i, row in enumerate(rows, 1):
         q = row["question"]
         b = _truncate(row["baseline_answer"])
         a = _truncate(row["agent_answer"])
         sc = row["agent_self_check"].split("。")[0] if row["agent_self_check"] else "-"
-        print(f"| {i} | {q} | {b} | {a} | {sc} |")
+        t = f"{row['t_baseline']:.1f}s / {row['t_agent']:.1f}s"
+        print(f"| {i} | {q} | {b} | {a} | {sc} | {t} |")
 
 
 def main() -> None:
