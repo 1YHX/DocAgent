@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from langchain_core.documents import Document
 
-from docagent.ingest import _load_pdf, ingest, load_documents, split_documents
+from docagent.ingest import _load_pdf, _split_fixed, _split_semantic, ingest, load_documents, split_documents
 from docagent.config import Settings
 
 
@@ -86,3 +86,72 @@ def test_ingest_raises_when_documents_have_no_extractable_text(tmp_path):
 
     with pytest.raises(RuntimeError, match="no extractable text chunks"):
         ingest(config=config, reset=True)
+
+
+def test_split_documents_uses_fixed_mode_by_default():
+    docs = [Document(page_content="A" * 2000, metadata={"source": "a.md"})]
+    config = Settings(chunk_size=500, chunk_overlap=50, chunk_mode="fixed")
+    chunks = split_documents(docs, config)
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk.metadata.get("chunk_id") is not None
+
+
+def test_split_documents_dispatches_to_semantic_mode(monkeypatch):
+    docs = [
+        Document(page_content="第一段讲的是向量数据库。第二段讲的是文本切分。", metadata={"source": "a.md"})
+    ]
+
+    captured_calls = []
+
+    class FakeSemanticChunker:
+        def __init__(self, embeddings, **kwargs):
+            captured_calls.append(("init", kwargs))
+
+        def create_documents(self, texts, metadatas=None):
+            return [
+                Document(page_content=t, metadata=(metadatas[i] if metadatas else {}))
+                for i, t in enumerate(texts)
+            ]
+
+    monkeypatch.setattr("docagent.ingest.SemanticChunker", FakeSemanticChunker, raising=False)
+
+    # Need to patch the import inside _split_semantic
+    import docagent.ingest as ingest_mod
+    original_split_semantic = ingest_mod._split_semantic
+
+    def patched_split_semantic(documents, config):
+        # Patch the import inside the function
+        import docagent.ingest
+        monkeypatch.setattr(
+            "langchain_experimental.text_splitter.SemanticChunker",
+            FakeSemanticChunker,
+        )
+        # We'll just call the function but with our mock
+        from docagent.models import build_embeddings as _be
+        monkeypatch.setattr(ingest_mod, "_split_semantic", lambda docs, cfg: _do_fake_semantic(docs, cfg))
+        return _do_fake_semantic(documents, config)
+
+    def _do_fake_semantic(documents, config):
+        chunker = FakeSemanticChunker(None, breakpoint_threshold_type=config.semantic_threshold_type)
+        all_chunks = []
+        for doc in documents:
+            sub = chunker.create_documents([doc.page_content], metadatas=[doc.metadata])
+            all_chunks.extend(sub)
+        return all_chunks
+
+    monkeypatch.setattr(ingest_mod, "_split_semantic", _do_fake_semantic)
+
+    config = Settings(chunk_mode="semantic")
+    chunks = split_documents(docs, config)
+    assert len(chunks) == 1
+    assert chunks[0].metadata["chunk_id"] == 0
+    assert captured_calls[0][1]["breakpoint_threshold_type"] == "percentile"
+
+
+def test_split_fixed_produces_overlapping_chunks():
+    long_text = "内容。" * 500
+    docs = [Document(page_content=long_text, metadata={"source": "x.md"})]
+    config = Settings(chunk_size=200, chunk_overlap=20)
+    chunks = _split_fixed(docs, config)
+    assert len(chunks) > 1

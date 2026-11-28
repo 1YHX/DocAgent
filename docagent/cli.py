@@ -304,6 +304,13 @@ def run_doctor(config: Settings = settings) -> int:
     print(f"\nKnowledge base directory: {config.source_dir}")
     print(f"Vector store directory: {config.persist_dir}")
     print(f"Collection: {config.collection_name}")
+    print(f"Chunk mode: {config.chunk_mode}")
+    if config.chunk_mode == "semantic":
+        print(f"Semantic threshold type: {config.semantic_threshold_type}")
+        threshold_display = config.semantic_threshold_amount if config.semantic_threshold_amount is not None else "auto"
+        print(f"Semantic threshold amount: {threshold_display}")
+    else:
+        print(f"Chunk size: {config.chunk_size} / overlap: {config.chunk_overlap}")
 
     if has_error:
         print("\nFix .env first. Start from .env.example and fill the missing values.", file=sys.stderr)

@@ -96,6 +96,13 @@ python scripts/benchmark.py --md      # Markdown 表格
 
 ## 设计取舍
 
+### 文本切分：固定长度 vs 语义切分
+
+DocAgent 支持两种切分模式（通过 `DOCAGENT_CHUNK_MODE` 配置）：
+
+- **`fixed`（默认）**：按字符长度 + 分隔符优先级切分（`RecursiveCharacterTextSplitter`），零额外开销，适合格式整齐的 Markdown 文档。
+- **`semantic`**：使用 `SemanticChunker` 计算相邻句子的 embedding 相似度，在语义跳变处切分。同一主题的内容聚在一个 chunk 里，检索时语义更完整；代价是切分时需要调用 Embedding API。
+
 ### 为什么用 LangGraph 而不是线性 chain？
 
 DocAgent 有条件分叉（生成 / 重查 / 兜底）和循环（rewrite → retrieve 最多 2 次），线性 chain 表达不了这种状态机，LangGraph 的 `StateGraph` 让图结构一目了然。

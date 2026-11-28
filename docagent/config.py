@@ -50,6 +50,13 @@ class Settings:
     max_retries: int = _int_env("DOCAGENT_MAX_RETRIES", 2)
     chunk_size: int = _int_env("DOCAGENT_CHUNK_SIZE", 1200)
     chunk_overlap: int = _int_env("DOCAGENT_CHUNK_OVERLAP", 180)
+    chunk_mode: str = os.getenv("DOCAGENT_CHUNK_MODE", "fixed")  # "fixed" or "semantic"
+    semantic_threshold_type: str = os.getenv(
+        "DOCAGENT_SEMANTIC_THRESHOLD_TYPE", "percentile"
+    )  # percentile | standard_deviation | interquartile | gradient
+    semantic_threshold_amount: float | None = (
+        _float_env("DOCAGENT_SEMANTIC_THRESHOLD_AMOUNT", 0.0) or None
+    )
 
 
 settings = Settings()

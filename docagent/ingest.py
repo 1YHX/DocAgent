@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import warnings
 from pathlib import Path
 
@@ -14,6 +15,10 @@ from docagent.vectorstore import get_vectorstore
 
 
 SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf"}
+
+# Regex that splits on Chinese/English sentence endings.
+# Covers：。！？!? and also ".\n" for Markdown paragraphs.
+_SENTENCE_SPLIT_RE = r"(?<=[。！？!?\.\n])\s*"
 
 
 def _load_pdf(path: Path) -> list[Document]:
@@ -54,15 +59,56 @@ def load_documents(source_dir: Path) -> list[Document]:
 
 
 def split_documents(documents: list[Document], config: Settings = settings) -> list[Document]:
+    if config.chunk_mode == "semantic":
+        chunks = _split_semantic(documents, config)
+    else:
+        chunks = _split_fixed(documents, config)
+    for index, chunk in enumerate(chunks):
+        chunk.metadata["chunk_id"] = index
+    return chunks
+
+
+def _split_fixed(documents: list[Document], config: Settings = settings) -> list[Document]:
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=config.chunk_size,
         chunk_overlap=config.chunk_overlap,
         separators=["\n\n", "\n", "。", "，", " ", ""],
     )
-    chunks = splitter.split_documents(documents)
-    for index, chunk in enumerate(chunks):
-        chunk.metadata["chunk_id"] = index
-    return chunks
+    return splitter.split_documents(documents)
+
+
+def _split_semantic(documents: list[Document], config: Settings = settings) -> list[Document]:
+    from langchain_experimental.text_splitter import SemanticChunker
+
+    from docagent.models import build_embeddings
+
+    kwargs: dict[str, object] = {
+        "breakpoint_threshold_type": config.semantic_threshold_type,
+        "sentence_split_regex": _SENTENCE_SPLIT_RE,
+    }
+    if config.semantic_threshold_amount is not None:
+        kwargs["breakpoint_threshold_amount"] = config.semantic_threshold_amount
+
+    chunker = SemanticChunker(build_embeddings(config), **kwargs)
+
+    # SemanticChunker works on plain text; we process each Document
+    # individually to preserve per-document metadata (source, page, etc.).
+    all_chunks: list[Document] = []
+    for doc in documents:
+        text = doc.page_content.strip()
+        if not text:
+            continue
+        try:
+            sub_chunks = chunker.create_documents(
+                [text],
+                metadatas=[doc.metadata],
+            )
+            all_chunks.extend(sub_chunks)
+        except Exception:
+            # Fallback: if semantic splitting fails for a document
+            # (e.g. too short to have sentence boundaries), keep it as-is.
+            all_chunks.append(doc)
+    return all_chunks
 
 
 def ingest(config: Settings = settings, reset: bool = False) -> int:
